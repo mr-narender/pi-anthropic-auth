@@ -5,6 +5,7 @@ import type {
   SimpleStreamOptions,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { DEFAULT_CLAUDE_CODE_ENTRYPOINT } from "./billing-header";
 import { createBillingVersionSync } from "./billing-version-sync";
 import {
   createLearnedClaudeCodeFloor,
@@ -40,6 +41,24 @@ export type AnthropicStreamSimple = (
   context: TranscriptContext,
   options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
+
+/** Optional collaborators for {@link createAnthropicOAuthStreamSimple}. */
+export interface AnthropicOAuthStreamOptions {
+  /**
+   * The Claude Code version floor learned from Anthropic's
+   * `claude_code_version_too_old` rejections.  It is owned once per
+   * registered wrapper, because it must outlive the per-request billing
+   * version sync; it defaults to a fresh floor, and the option exists so tests
+   * can observe it.
+   */
+  learnedFloor?: LearnedClaudeCodeFloor;
+  /**
+   * Returns the billing header's `cc_entrypoint` label.  Called once per OAuth
+   * request, so shaping and the billing-version sync build that request's
+   * headers with one label; defaults to `DEFAULT_CLAUDE_CODE_ENTRYPOINT`.
+   */
+  readEntrypoint?: () => string;
+}
 
 /**
  * Returns true when the resolved API key is an Anthropic OAuth access token.
@@ -96,14 +115,14 @@ export function isAnthropicOAuthToken(
  *   also have recursed, because `registerProvider` bridged this wrapper into
  *   that slot.  The related 0.79.x lazy-registration clobber is precluded by
  *   the >=0.86.0 peer floor (Issue #28, Issue #40).
- * @param learnedFloor The Claude Code version floor learned from Anthropic's
- *   `claude_code_version_too_old` rejections.  It is owned here, once per
- *   registered wrapper, because it must outlive the per-request billing
- *   version sync; the parameter exists so tests can observe it.
+ * @param options See {@link AnthropicOAuthStreamOptions}.
  */
 export function createAnthropicOAuthStreamSimple(
   delegate: AnthropicStreamSimpleDelegate,
-  learnedFloor: LearnedClaudeCodeFloor = createLearnedClaudeCodeFloor(),
+  {
+    learnedFloor = createLearnedClaudeCodeFloor(),
+    readEntrypoint = () => DEFAULT_CLAUDE_CODE_ENTRYPOINT,
+  }: AnthropicOAuthStreamOptions = {},
 ): AnthropicStreamSimple {
   return (model, context, options) => {
     // Resolved once per request rather than per payload: the token decides
@@ -121,8 +140,12 @@ export function createAnthropicOAuthStreamSimple(
     // billing block back (Issue #90).  The sync object is constructed only
     // for OAuth requests, so an API-key request keeps the caller's `fetch`
     // (or none) untouched.
+    //
+    // The sync rebuilds the header shaping emitted by exact string, so both
+    // must use one label: it is read once here (Issue #91).
+    const entrypoint = isOAuthRequest ? readEntrypoint() : undefined;
     const versionSync = isOAuthRequest
-      ? createBillingVersionSync(learnedFloor, options.fetch)
+      ? createBillingVersionSync(learnedFloor, options.fetch, entrypoint)
       : undefined;
 
     const composeCallerOnPayload = async (
@@ -144,7 +167,7 @@ export function createAnthropicOAuthStreamSimple(
       }
 
       versionSync?.recordRequest(upstream);
-      return shapeAnthropicOAuthPayload(upstream);
+      return shapeAnthropicOAuthPayload(upstream, entrypoint);
     };
 
     // `provider-composer` only invokes this transport when
