@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { MessageParam } from "./anthropic-message";
 
 // ---------------------------------------------------------------------------
@@ -12,6 +11,11 @@ import type { MessageParam } from "./anthropic-message";
 // The recipe below must match what Anthropic's backend expects.  The version
 // is a parameter rather than a module constant so the transport can rebuild
 // the same header at a different version (see `src/claude-code-version.ts`).
+//
+// Hashing uses Web Crypto rather than `node:crypto`, so the public
+// `./oauth-transport` entry runs on runtimes without Node APIs, such as a
+// Cloudflare Worker without Node compat (Issue #94).  Its bytes match
+// `createHash("sha256")` over the same string.
 // ---------------------------------------------------------------------------
 
 /** Salt used in the billing header suffix hash. */
@@ -20,8 +24,20 @@ export const BILLING_HEADER_SALT = "59cf53e54c78";
 /** Character positions sampled from the first user message for the billing hash. */
 export const BILLING_HEADER_POSITIONS = [4, 7, 20] as const;
 
-/** Entrypoint identifier included in the billing header. */
-export const CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
+/**
+ * Default entrypoint label in the billing header (`cc_entrypoint`).
+ *
+ * Claude Code sends `sdk-cli` from print mode (`claude -p`) and `cli` from
+ * its interactive app (observed on 2.1.309).  `sdk-cli` seems the closer fit
+ * for a program driving the model.
+ *
+ * Users have reported `sdk-*` labels drawing down the 5-hour window faster
+ * (https://github.com/anthropics/claude-code/issues/97074); Anthropic has not
+ * said whether that is intended.  Users can set their own label with the
+ * `entrypoint` key in the extension's config file (Issue #91).  See Issue #83
+ * before changing this default.
+ */
+export const DEFAULT_CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
 
 /** Prefix every billing header carries, used to detect an already-shaped block. */
 export const BILLING_HEADER_MARKER = "x-anthropic-billing-header:";
@@ -55,32 +71,43 @@ export function getFirstUserText(messages: MessageParam[]): string {
  * Builds the `x-anthropic-billing-header` value for a request.
  *
  * Returns `undefined` when there is no first user text to hash, since the
- * header's `cch` field is derived from it.
+ * header's `cch` field is derived from it.  The `entrypoint` label is plain
+ * text: neither hash reads it.
  */
-export function buildBillingHeaderValue(
+export async function buildBillingHeaderValue(
   messageText: string,
   claudeCodeVersion: string,
-): string | undefined {
+  entrypoint: string,
+): Promise<string | undefined> {
   if (!messageText) {
     return undefined;
   }
 
-  const cch = createHash("sha256")
-    .update(messageText)
-    .digest("hex")
-    .slice(0, 5);
+  const cch = (await sha256Hex(messageText)).slice(0, 5);
   const sampledCharacters = BILLING_HEADER_POSITIONS.map(
     (index) => messageText[index] || "0",
   ).join("");
-  const suffix = createHash("sha256")
-    .update(`${BILLING_HEADER_SALT}${sampledCharacters}${claudeCodeVersion}`)
-    .digest("hex")
-    .slice(0, 3);
+  const suffix = (
+    await sha256Hex(
+      `${BILLING_HEADER_SALT}${sampledCharacters}${claudeCodeVersion}`,
+    )
+  ).slice(0, 3);
 
   return [
     BILLING_HEADER_MARKER,
     `cc_version=${claudeCodeVersion}.${suffix};`,
-    `cc_entrypoint=${CLAUDE_CODE_ENTRYPOINT};`,
+    `cc_entrypoint=${entrypoint};`,
     `cch=${cch};`,
   ].join(" ");
+}
+
+/** Lowercase hex SHA-256 of the string's UTF-8 bytes. */
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
 }

@@ -1,6 +1,5 @@
 ---
 description: Read a GitHub issue, gather context, and write a numbered plan to docs/plans/
-model: anthropic/claude-opus-5-5
 ---
 
 # Plan a GitHub issue
@@ -51,9 +50,10 @@ Before investigating the issue, load skills relevant to the change:
    Note whether each is implemented yet — your plan must say what it depends on vs. defers.
    Then search for open issues the body does **not** reference but that touch the same module or symbol (`gh issue list --state open --search "<symbol>"`) — a sibling issue on the same file changes the framing, and the operator should not have to supply it.
    Sweep open PRs the same way (`gh pr list --state open`) — a third-party PR on the same module often carries a diagnosis the issue omits, and it becomes a close target at ship time.
-   When the diagnosis attributes the defect to an upstream dependency, search that tracker before treating the mechanism as settled (`gh issue list --repo <owner/repo> --state all --search "<mechanism>"`; `earendil-works/pi` for Pi).
+   When the diagnosis attributes the defect to an upstream dependency, search that tracker before treating the mechanism as settled (`gh issue list --repo <owner/repo> --state all --search "<mechanism>"`; `earendil-works/pi` for Pi, `anthropics/claude-code` for Anthropic server behavior such as metering, rejections, and version gates).
    Verifying the source and verifying the maintainer's posture are different claims.
-   Searching the tracker is not reading the code: when the report blames a named project, read that project's source and the published tarball of the version the reporter ran (`pnpm view <pkg> dist.tarball`).
+   Searching the tracker is not reading the code: when the report blames or names a project (a dependency it blames, or a host that consumes this package), read that project's source and the published tarball of the version the reporter ran (`pnpm view <pkg> dist.tarball`).
+   For a Pi package (`pi-ai`, `pi-coding-agent`, `pi-durable`, ...), read the source in the local clone at `~/development/pi/pi` first.
    When the design rests on the dependency's internal behavior rather than its API, also read that mechanism in the tracking checkout (`~/development/pi/pi` for Pi) and confirm it is unchanged from the pinned version.
    The tracker answers the maintainer's posture; the checkout answers whether the code already moved.
 4. Open the source files most relevant to the change and skim them before writing.
@@ -128,6 +128,7 @@ Measure when the command runs in under a minute; an inferred number with false p
 A qualitative cost claim ("only reformats", "nothing is lost") is measurable too — produce the output and diff it before offering the option.
 When the proposal also has design ambiguities, fold those into the same `ask-user` call.
 Let the operator's answers — not the issue body — drive the plan's Goals and Design Overview.
+When an answer drops or rewrites an acceptance criterion the issue lists, edit the issue's Acceptance list right after the decision: strike the dropped part, give the reason, and link the plan; the pre-completion reviewer checks criteria against the issue body, not the plan.
 
 When the design adopts a mechanism from a third party — an issue body, a comment, or a PR, on any issue whoever filed it — record the `Co-authored-by:` trailer in the plan's TDD Order, resolved to a real line, not an instruction to resolve one.
 A patch set aside for one gap still credits the mechanism the plan keeps, and the implementing session commits without re-reading the issue.
@@ -190,7 +191,7 @@ Then an H1 title (e.g., `# <short descriptive title>`) — required by markdownl
   When a step reworks the documented behavior of a mechanism rather than removing a symbol (e.g. a patch description, an architecture note, or wording like "prepends" → "includes"), also grep `AGENTS.md` and `.pi/skills/anthropic/SKILL.md` for the mechanism name — reworded prose carries no removed symbol to match.
   A diagram is prose too: when a step changes a control flow or call order, read `docs/architecture.md`'s Mermaid blocks — a node label models the mechanism without naming the symbol, so the symbol grep cannot see it.
   When a step renames a heading, anchor, or named concept another doc may cite as an example (not just a source symbol), widen the skill grep to the whole `.pi/skills/` tree — a shared skill (`improvement-discovery`, `code-design`) can name a doc's section by heading, and `anthropic` alone misses it.
-  When a step resequences or reworks a documented workflow or step-order, grep the edited file itself (not only sibling docs) for other passages describing the same sequence — a prompt or skill often states its workflow twice (a narrative list plus an Output-format section), and editing one leaves the other stale.
+  When a step resequences, reworks, or drops a documented workflow, step-order, or command block, grep the edited file itself (not only sibling docs) for other copies of it — a prompt or skill often states the same thing twice (a narrative list plus an Output-format section, or one command block in two sections), and editing one leaves the other stale.
   When Design Overview names more than one stale claim, grep once per claim using that claim's own vocabulary — distinct claims rarely share keywords.
   A "routes through the API registry" grep does not match "the registry entry is our own wrapper, so reading it would loop."
   When a step removes a call to a private (non-exported) function, grep the file for other callers — if the removed call was the sole call site, list the function for removal in the same step.

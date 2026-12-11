@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { describe, test } from "vitest";
 
 import {
   CLAUDE_CODE_VERSION,
   CLAUDE_CODE_VERSION_ENV,
   resolveClaudeCodeVersion,
 } from "#src/claude-code-version";
+import { MINIMAL_ANTHROPIC_OAUTH_PROMPT } from "#src/constants";
 import { shapeAnthropicOAuthPayload } from "#src/request-shaping";
 import {
   buildExpectedBillingHeader,
   withVersionOverride,
 } from "#test/billing-header-fixtures";
+import { PI_WORDING_1_5 } from "#test/system-prompt-fixture-parts";
 
 const TEST_MODEL = "claude-haiku-4-5";
 
@@ -41,7 +43,7 @@ function createOAuthPayload(overrides: Record<string, unknown> = {}) {
   };
 }
 
-test("shapes any anthropic-messages payload (OAuth gating handled by the transport)", () => {
+test("shapes any anthropic-messages payload (OAuth gating handled by the transport)", async () => {
   // shapeAnthropicOAuthPayload no longer sniffs system-prompt markers: the
   // transport wrapper gates on the sk-ant-oat token, so this function shapes
   // whatever valid anthropic-messages payload it is handed.
@@ -52,25 +54,25 @@ test("shapes any anthropic-messages payload (OAuth gating handled by the transpo
     system: [{ type: "text", text: "Generic system prompt." }],
   };
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
   const systemBlocks = shaped.system as Array<{ text: string }>;
 
   assert.ok(systemBlocks[0]?.text.includes("x-anthropic-billing-header:"));
   assert.equal(systemBlocks[1]?.text, "Generic system prompt.");
 });
 
-test("returns non-anthropic-messages payloads unchanged", () => {
+test("returns non-anthropic-messages payloads unchanged", async () => {
   // Structural guard: anything that is not a streaming messages payload is a
   // pass-through, regardless of OAuth state.
   const payload = { not: "an anthropic payload" };
 
-  assert.equal(shapeAnthropicOAuthPayload(payload), payload);
+  assert.equal(await shapeAnthropicOAuthPayload(payload), payload);
 });
 
-test("prepends the billing header block without adding cache control on OAuth payloads", () => {
+test("prepends the billing header block without adding cache control on OAuth payloads", async () => {
   const payload = createOAuthPayload({ "anthropic-beta": "existing-beta" });
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload &
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload &
     Record<string, unknown>;
   const systemBlocks = shaped.system as Array<{
     text: string;
@@ -85,6 +87,25 @@ test("prepends the billing header block without adding cache control on OAuth pa
   assert.equal(systemBlocks[0]?.cache_control, undefined);
   assert.equal(systemBlocks[1]?.text, payload.system[0]?.text);
   assert.equal(shaped["anthropic-beta"], "existing-beta");
+});
+
+test("prepends a billing header carrying the given entrypoint label", async () => {
+  const payload = createOAuthPayload();
+
+  const shaped = (await shapeAnthropicOAuthPayload(
+    payload,
+    "pi-agent",
+  )) as typeof payload;
+  const systemBlocks = shaped.system as Array<{ text: string }>;
+
+  assert.equal(
+    systemBlocks[0]?.text,
+    buildExpectedBillingHeader(
+      "Please summarize this repository status.",
+      CLAUDE_CODE_VERSION,
+      "pi-agent",
+    ),
+  );
 });
 
 test("pins a Claude Code version at or above the Opus 5.5 floor", () => {
@@ -116,11 +137,11 @@ test("trims a configured Claude Code version", () => {
   );
 });
 
-test("uses the configured Claude Code version in the billing header", () => {
+test("uses the configured Claude Code version in the billing header", async () => {
   withVersionOverride("2.1.300");
 
   const payload = createOAuthPayload();
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
   const systemBlocks = shaped.system as Array<{ text: string }>;
 
   // The override must reach both the emitted cc_version and its hashed suffix.
@@ -143,16 +164,16 @@ test("rejects a malformed Claude Code version override", () => {
   }
 });
 
-test("does not add anthropic-beta to the request body when it is absent", () => {
+test("does not add anthropic-beta to the request body when it is absent", async () => {
   const payload = createOAuthPayload();
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload &
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload &
     Record<string, unknown>;
 
   assert.equal("anthropic-beta" in shaped, false);
 });
 
-test("does not increase the number of cache-controlled system blocks", () => {
+test("does not increase the number of cache-controlled system blocks", async () => {
   const payload = createOAuthPayload({
     system: [
       {
@@ -178,7 +199,7 @@ test("does not increase the number of cache-controlled system blocks", () => {
     ],
   });
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
   const systemBlocks = shaped.system as Array<{ cache_control?: unknown }>;
 
   assert.equal(systemBlocks.length, 5);
@@ -189,7 +210,7 @@ test("does not increase the number of cache-controlled system blocks", () => {
   assert.equal(systemBlocks[0]?.cache_control, undefined);
 });
 
-test("does not duplicate an existing billing header block", () => {
+test("does not duplicate an existing billing header block", async () => {
   const billingHeader = buildExpectedBillingHeader(
     "Please summarize this repository status.",
   );
@@ -203,14 +224,14 @@ test("does not duplicate an existing billing header block", () => {
     ],
   });
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
   const systemBlocks = shaped.system as Array<{ text: string }>;
 
   assert.equal(systemBlocks.length, 2);
   assert.equal(systemBlocks[0]?.text, billingHeader);
 });
 
-test("leaves payloads without a user text message unchanged", () => {
+test("leaves payloads without a user text message unchanged", async () => {
   const payload = createOAuthPayload({
     messages: [
       {
@@ -220,12 +241,12 @@ test("leaves payloads without a user text message unchanged", () => {
     ],
   });
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
 
   assert.deepEqual(shaped.system, payload.system);
 });
 
-test("shapes OAuth payloads detected by the injected billing header marker", () => {
+test("shapes OAuth payloads detected by the injected billing header marker", async () => {
   const payload = {
     model: TEST_MODEL,
     stream: true,
@@ -246,12 +267,12 @@ test("shapes OAuth payloads detected by the injected billing header marker", () 
     ],
   };
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
 
   assert.equal(shaped.system[0]?.text, payload.system[0]?.text);
 });
 
-test("shapes Pi default system prompt in OAuth payloads", () => {
+test("shapes Pi default system prompt in OAuth payloads", async () => {
   const piDefaultPrompt = [
     "You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.",
     "",
@@ -279,7 +300,7 @@ test("shapes Pi default system prompt in OAuth payloads", () => {
     ],
   });
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
   const systemBlocks = shaped.system as Array<{ text: string }>;
 
   // The billing header is prepended
@@ -303,7 +324,7 @@ test("shapes Pi default system prompt in OAuth payloads", () => {
   );
 });
 
-test("shapes the Pi default system prompt preamble when present", () => {
+test("shapes the Pi default system prompt preamble when present", async () => {
   const piDefaultPrompt = [
     "You are an expert coding assistant operating inside pi, a coding agent harness. You help users.",
     "",
@@ -323,7 +344,7 @@ test("shapes the Pi default system prompt preamble when present", () => {
     ],
   };
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
   const systemBlocks = shaped.system as Array<{ text: string }>;
 
   // Billing header is prepended and the Pi identity preamble is stripped.
@@ -335,7 +356,7 @@ test("shapes the Pi default system prompt preamble when present", () => {
   );
 });
 
-test("shapes OAuth payloads detected by the minimal neutral system prompt marker", () => {
+test("shapes OAuth payloads detected by the minimal neutral system prompt marker", async () => {
   const payload = {
     model: TEST_MODEL,
     stream: true,
@@ -350,7 +371,7 @@ test("shapes OAuth payloads detected by the minimal neutral system prompt marker
     ],
   };
 
-  const shaped = shapeAnthropicOAuthPayload(payload) as typeof payload;
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as typeof payload;
   const systemBlocks = shaped.system as Array<{ text: string }>;
 
   assert.equal(
@@ -391,8 +412,10 @@ function payloadWithSystemMessage(content: unknown) {
   });
 }
 
-function shapedMessages(payload: unknown): Array<Record<string, unknown>> {
-  const shaped = shapeAnthropicOAuthPayload(payload) as {
+async function shapedMessages(
+  payload: unknown,
+): Promise<Array<Record<string, unknown>>> {
+  const shaped = (await shapeAnthropicOAuthPayload(payload)) as {
     messages: Array<Record<string, unknown>>;
   };
   return shaped.messages;
@@ -411,8 +434,8 @@ function blockText(
     : undefined;
 }
 
-test("drops a mid-conversation docs section update entirely", () => {
-  const messages = shapedMessages(
+test("drops a mid-conversation docs section update entirely", async () => {
+  const messages = await shapedMessages(
     payloadWithSystemMessage([
       { type: "text", text: sectionUpdate("docs", PI_DOCS_UPDATE_BODY) },
     ]),
@@ -425,13 +448,13 @@ test("drops a mid-conversation docs section update entirely", () => {
   );
 });
 
-test("strips the filler from a mid-conversation tools section update", () => {
+test("strips the filler from a mid-conversation tools section update", async () => {
   const body = [
     "- read: Read file contents",
     "",
     "In addition to the tools above, you may have access to other custom tools depending on the project.",
   ].join("\n");
-  const messages = shapedMessages(
+  const messages = await shapedMessages(
     payloadWithSystemMessage([
       { type: "text", text: sectionUpdate("tools", body) },
     ]),
@@ -444,10 +467,63 @@ test("strips the filler from a mid-conversation tools section update", () => {
   );
 });
 
-test("replaces a mid-conversation preamble update carrying the Pi identity", () => {
+describe("mid-conversation updates in pi >=1.5 wording", () => {
+  test("drops a docs section update", async () => {
+    const body = [
+      PI_WORDING_1_5.docsIntro,
+      "- Main documentation: /home/user/.pi/agent/README.md",
+    ].join("\n");
+    const messages = await shapedMessages(
+      payloadWithSystemMessage([
+        { type: "text", text: sectionUpdate("docs", body) },
+      ]),
+    );
+
+    assert.deepEqual(
+      messages.map((message) => message.role),
+      ["user"],
+    );
+  });
+
+  test("strips the filler from a tools section update", async () => {
+    const body = [
+      "- read: Read file contents",
+      "",
+      PI_WORDING_1_5.toolsFiller,
+    ].join("\n");
+    const messages = await shapedMessages(
+      payloadWithSystemMessage([
+        { type: "text", text: sectionUpdate("tools", body) },
+      ]),
+    );
+
+    assert.equal(
+      blockText(messages, 1),
+      sectionUpdate("tools", "- read: Read file contents"),
+    );
+  });
+
+  test("replaces a preamble update carrying the Pi identity", async () => {
+    const messages = await shapedMessages(
+      payloadWithSystemMessage([
+        {
+          type: "text",
+          text: `Updated system prompt section "preamble":\n\n${PI_WORDING_1_5.preamble}`,
+        },
+      ]),
+    );
+
+    assert.equal(
+      blockText(messages, 1),
+      `Updated system prompt section "preamble":\n\n${MINIMAL_ANTHROPIC_OAUTH_PROMPT}`,
+    );
+  });
+});
+
+test("replaces a mid-conversation preamble update carrying the Pi identity", async () => {
   // `diffSystemPromptSections` iterates every section including `preamble`,
   // which upstream renders untagged, so the identity can arrive this way too.
-  const messages = shapedMessages(
+  const messages = await shapedMessages(
     payloadWithSystemMessage([
       {
         type: "text",
@@ -463,17 +539,17 @@ test("replaces a mid-conversation preamble update carrying the Pi identity", () 
   assert.ok(text.includes("You are an expert coding assistant.\n"));
 });
 
-test("keeps a mid-conversation update for a section it does not own", () => {
+test("keeps a mid-conversation update for a section it does not own", async () => {
   const update = sectionUpdate("project_context", "Team guidance.");
-  const messages = shapedMessages(
+  const messages = await shapedMessages(
     payloadWithSystemMessage([{ type: "text", text: update }]),
   );
 
   assert.equal(blockText(messages, 1), update);
 });
 
-test("keeps non-text blocks when a system message's only text block is dropped", () => {
-  const messages = shapedMessages(
+test("keeps non-text blocks when a system message's only text block is dropped", async () => {
+  const messages = await shapedMessages(
     payloadWithSystemMessage([
       { type: "text", text: sectionUpdate("docs", PI_DOCS_UPDATE_BODY) },
       { type: "tool_addition", tool: { type: "tool_reference", name: "Read" } },
@@ -489,7 +565,7 @@ test("keeps non-text blocks when a system message's only text block is dropped",
   ]);
 });
 
-test("keeps a per-message effort system message that has no content", () => {
+test("keeps a per-message effort system message that has no content", async () => {
   // Pi 0.87.1 carries the requested effort on managed-effort models
   // (claude-opus-5-5, claude-opus-5, claude-fable-5-1) as content-less
   // system messages; the top-level `output_config` is pinned to "high".
@@ -504,14 +580,14 @@ test("keeps a per-message effort system message that has no content", () => {
     ],
   });
 
-  assert.deepEqual(shapedMessages(payload), payload.messages);
+  assert.deepEqual(await shapedMessages(payload), payload.messages);
 });
 
-test("keeps effort on a system message whose only text block is dropped", () => {
+test("keeps effort on a system message whose only text block is dropped", async () => {
   const payload = payloadWithSystemMessage([
     { type: "text", text: sectionUpdate("docs", PI_DOCS_UPDATE_BODY) },
   ]);
-  const messages = shapedMessages({
+  const messages = await shapedMessages({
     ...payload,
     messages: payload.messages.map((message) =>
       message.role === "system"
@@ -527,9 +603,9 @@ test("keeps effort on a system message whose only text block is dropped", () => 
   });
 });
 
-test("drops only the docs part of a multi-section update", () => {
+test("drops only the docs part of a multi-section update", async () => {
   const toolsUpdate = sectionUpdate("tools", "- read: Read file contents");
-  const messages = shapedMessages(
+  const messages = await shapedMessages(
     payloadWithSystemMessage([
       {
         type: "text",
@@ -545,8 +621,8 @@ test("drops only the docs part of a multi-section update", () => {
   );
 });
 
-test("drops a removal notice for pi's own docs section", () => {
-  const messages = shapedMessages(
+test("drops a removal notice for pi's own docs section", async () => {
+  const messages = await shapedMessages(
     payloadWithSystemMessage([
       { type: "text", text: 'Removed system prompt section "docs".' },
     ]),
@@ -559,8 +635,8 @@ test("drops a removal notice for pi's own docs section", () => {
   );
 });
 
-test("leaves a system message with plain text untouched", () => {
-  const messages = shapedMessages(
+test("leaves a system message with plain text untouched", async () => {
+  const messages = await shapedMessages(
     payloadWithSystemMessage([
       { type: "text", text: "Some unframed system note." },
     ]),
@@ -569,7 +645,7 @@ test("leaves a system message with plain text untouched", () => {
   assert.equal(blockText(messages, 1), "Some unframed system note.");
 });
 
-test("leaves user and assistant messages untouched", () => {
+test("leaves user and assistant messages untouched", async () => {
   const update = sectionUpdate("docs", PI_DOCS_UPDATE_BODY);
   const payload = createOAuthPayload({
     messages: [
@@ -578,7 +654,7 @@ test("leaves user and assistant messages untouched", () => {
     ],
   });
 
-  const messages = shapedMessages(payload);
+  const messages = await shapedMessages(payload);
 
   assert.equal(messages.length, 2);
   assert.equal(blockText(messages, 0), update);

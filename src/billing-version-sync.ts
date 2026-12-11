@@ -1,6 +1,11 @@
 import type { FetchFunction } from "@earendil-works/pi-ai";
 import type { MessageParam } from "./anthropic-message";
-import { buildBillingHeaderValue, getFirstUserText } from "./billing-header";
+import {
+  BILLING_HEADER_MARKER,
+  buildBillingHeaderValue,
+  DEFAULT_CLAUDE_CODE_ENTRYPOINT,
+  getFirstUserText,
+} from "./billing-header";
 import {
   hasClaudeCodeVersionOverride,
   higherVersion,
@@ -9,6 +14,7 @@ import {
   resolveClaudeCodeVersion,
 } from "./claude-code-version";
 import { debugLog } from "./debug";
+import { withBillingBlockOnContinuation } from "./thread-continuation";
 import {
   type ClaudeCodeVersionRejection,
   describeRecoveryHint,
@@ -36,6 +42,15 @@ import {
  * and teaches it to the shared {@link LearnedClaudeCodeFloor} so later
  * requests go out at it directly.  Only a 400 is ever read, and only through
  * a clone, so the streaming success path is untouched.
+ *
+ * pi-ai >=1.5.0 sends later turns of a session as message-thread
+ * continuations without `system`.  The sync splices the billing block back
+ * into each one, the shape Claude Code sends, so a continuation is raised and
+ * recovered like any other request (Issue #90).
+ *
+ * A rejected request that carried no billing header is neither retried nor
+ * learned from: Anthropic gated Pi's own user-agent, so the hint says to
+ * upgrade Pi (Issue #86).
  */
 export interface BillingVersionSync {
   /**
@@ -57,11 +72,25 @@ export interface BillingVersionSync {
   fetch: FetchFunction;
 }
 
+/**
+ * @param entrypoint The `cc_entrypoint` label shaping put in this request's
+ *   billing header.  Every header the sync builds must carry the same label,
+ *   or the exact-string rebuild cannot find the one shaping emitted.
+ */
 export function createBillingVersionSync(
   learnedFloor: LearnedClaudeCodeFloor,
   baseFetch?: FetchFunction,
+  entrypoint: string = DEFAULT_CLAUDE_CODE_ENTRYPOINT,
 ): BillingVersionSync {
   let firstUserText = "";
+
+  /**
+   * The billing header for the recorded conversation at `version`, or
+   * `undefined` when no first user text was recorded.
+   */
+  function headerAt(version: string): Promise<string | undefined> {
+    return buildBillingHeaderValue(firstUserText, version, entrypoint);
+  }
 
   /**
    * Returns `body` with its billing header moved from `fromVersion` to
@@ -70,15 +99,17 @@ export function createBillingVersionSync(
    * Every bail-out is deliberate: we never construct a body we cannot verify
    * against the exact header string shaping emitted moments earlier.
    */
-  function rebuildBody(
+  async function rebuildBody(
     body: BodyInit | null | undefined,
     fromVersion: string,
     toVersion: string,
-  ): string | undefined {
+  ): Promise<string | undefined> {
     if (!firstUserText || typeof body !== "string") return undefined;
 
-    const fromHeader = buildBillingHeaderValue(firstUserText, fromVersion);
-    const toHeader = buildBillingHeaderValue(firstUserText, toVersion);
+    const [fromHeader, toHeader] = await Promise.all([
+      headerAt(fromVersion),
+      headerAt(toVersion),
+    ]);
     if (!fromHeader || !toHeader || !body.includes(fromHeader)) {
       return undefined;
     }
@@ -101,20 +132,28 @@ export function createBillingVersionSync(
 
   const syncFetch = (async (input, init) => {
     const dispatch = baseFetch ?? globalThis.fetch;
-    const pinned = resolveClaudeCodeVersion();
-    const target = targetVersion(readUserAgent(input, init));
-    const upgraded =
-      target === pinned ? undefined : rebuildBody(init?.body, pinned, target);
-    const sentInit =
-      upgraded === undefined ? init : { ...init, body: upgraded };
-    // When the upgrade could not be verified, the body still carries the pin.
-    const sentVersion = upgraded === undefined ? pinned : target;
+    const userAgent = readUserAgent(input, init);
+    const { init: sentInit, version: sentVersion } = await prepareOutgoing(
+      init,
+      userAgent,
+    );
 
     const response = await dispatch(input, sentInit);
     const rejection = await readVersionRejection(response);
     if (!rejection) return response;
 
-    const recovery = planRecovery(rejection, sentInit?.body, sentVersion);
+    // Checked before `planRecovery`, which would learn the floor and blame
+    // the override: without our header, Anthropic gated Pi's user-agent, so
+    // neither the floor nor the override bears on it.  A retry body always
+    // carries the header, so only this first rejection can be header-less.
+    if (lacksBillingHeader(sentInit?.body)) {
+      return hintedResponse(response, rejection, {
+        kind: "no-billing-header",
+        userAgentVersion: readClaudeCliVersion(userAgent),
+      });
+    }
+
+    const recovery = await planRecovery(rejection, sentInit?.body, sentVersion);
     if (recovery.kind === "hint") {
       return hintedResponse(response, rejection, recovery.reason);
     }
@@ -129,7 +168,7 @@ export function createBillingVersionSync(
     if (!retryRejection) return retried;
 
     // One retry only: a second rejection is explained, never chased.
-    const second = planRecovery(
+    const second = await planRecovery(
       retryRejection,
       recovery.body,
       recovery.requiredVersion,
@@ -144,6 +183,50 @@ export function createBillingVersionSync(
   }) as FetchFunction;
 
   /**
+   * The request as it goes out, and the version its billing header carries.
+   *
+   * A message-thread continuation first gets the billing block at the pin,
+   * so it then takes the same path as every other request: the header is
+   * raised from the pin to {@link targetVersion} when that can be verified,
+   * and otherwise goes out at the pin.
+   */
+  async function prepareOutgoing(
+    init: RequestInit | undefined,
+    userAgent: string | undefined,
+  ): Promise<{ init: RequestInit | undefined; version: string }> {
+    const pinned = resolveClaudeCodeVersion();
+    const attached = await attachToContinuation(init?.body, pinned);
+    const body = attached ?? init?.body;
+    const target = targetVersion(userAgent);
+    const upgraded =
+      target === pinned ? undefined : await rebuildBody(body, pinned, target);
+    const sentBody = upgraded ?? attached;
+    const sentInit =
+      sentBody === undefined ? init : { ...init, body: sentBody };
+    // When the upgrade could not be verified, the body still carries the pin.
+    return {
+      init: sentInit,
+      version: upgraded === undefined ? pinned : target,
+    };
+  }
+
+  /**
+   * Returns `body` with the billing block at `version` spliced in, when it is
+   * a message-thread continuation without `system` and a header can be built
+   * for the recorded conversation; otherwise `undefined`.
+   */
+  async function attachToContinuation(
+    body: BodyInit | null | undefined,
+    version: string,
+  ): Promise<string | undefined> {
+    if (typeof body !== "string") return undefined;
+    const header = await headerAt(version);
+    return header === undefined
+      ? undefined
+      : withBillingBlockOnContinuation(body, header);
+  }
+
+  /**
    * Decides whether a rejected request can be retried at the floor Anthropic
    * named, and if not, which hint explains why.
    *
@@ -151,11 +234,11 @@ export function createBillingVersionSync(
    * next request goes out at it.  An explicit user pin is absolute, so it is
    * neither retried nor taught to the floor.
    */
-  function planRecovery(
+  async function planRecovery(
     rejection: ClaudeCodeVersionRejection,
     sentBody: BodyInit | null | undefined,
     sentVersion: string,
-  ): Recovery {
+  ): Promise<Recovery> {
     const required = rejection.requiredVersion;
     if (hasClaudeCodeVersionOverride()) {
       return hint({
@@ -168,7 +251,7 @@ export function createBillingVersionSync(
       return hint({ kind: "set-override", requiredVersion: undefined });
 
     learnedFloor.learn(required);
-    const body = rebuildBody(sentBody, sentVersion, required);
+    const body = await rebuildBody(sentBody, sentVersion, required);
     if (body === undefined) {
       return hint({ kind: "set-override", requiredVersion: required });
     }
@@ -187,6 +270,18 @@ export function createBillingVersionSync(
     },
     fetch: syncFetch,
   };
+}
+
+/**
+ * True when a request body provably carries no billing header.
+ *
+ * No header can be built when the conversation's first user message has no
+ * text: shaping adds none, and a message-thread continuation gets none
+ * attached.  A body that is not a string cannot be inspected, so it is not
+ * reported as header-less.
+ */
+function lacksBillingHeader(body: BodyInit | null | undefined): boolean {
+  return typeof body === "string" && !body.includes(BILLING_HEADER_MARKER);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
