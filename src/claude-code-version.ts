@@ -19,6 +19,8 @@
 // (measured live on pi 0.99.1; no floor named).
 // ---------------------------------------------------------------------------
 
+import { type Environment, processEnvironment } from "./process-environment";
+
 /**
  * Claude Code version string embedded in the billing header.
  *
@@ -27,7 +29,7 @@
  * too far from what Anthropic expects, OAuth requests may be rejected or
  * counted incorrectly.
  */
-export const CLAUDE_CODE_VERSION = "2.1.280";
+export const CLAUDE_CODE_VERSION = "2.1.323";
 
 /**
  * Environment variable that overrides {@link CLAUDE_CODE_VERSION}.
@@ -52,7 +54,7 @@ const CLAUDE_CODE_VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
  * silently sending the bundled version the user was trying to replace.
  */
 export function resolveClaudeCodeVersion(
-  environment: NodeJS.ProcessEnv = process.env,
+  environment: Environment = processEnvironment(),
 ): string {
   const configuredVersion = environment[CLAUDE_CODE_VERSION_ENV]?.trim();
   if (!configuredVersion) {
@@ -73,7 +75,7 @@ export function resolveClaudeCodeVersion(
  * leave a user's pin alone rather than raising it from Pi's reported version.
  */
 export function hasClaudeCodeVersionOverride(
-  environment: NodeJS.ProcessEnv = process.env,
+  environment: Environment = processEnvironment(),
 ): boolean {
   return Boolean(environment[CLAUDE_CODE_VERSION_ENV]?.trim());
 }
