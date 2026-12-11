@@ -71,16 +71,10 @@ function normalizeSystemBlock(block: unknown): TextBlock {
   return { type: "text", text: "" };
 }
 
-function prependBillingHeader(
+function prependBillingBlock(
   system: unknown,
-  messages: MessageParam[],
-  entrypoint: string,
+  billingHeader: string | undefined,
 ): unknown {
-  const billingHeader = buildBillingHeaderValue(
-    getFirstUserText(messages),
-    resolveClaudeCodeVersion(),
-    entrypoint,
-  );
   if (!billingHeader) {
     return system;
   }
@@ -214,10 +208,10 @@ function shouldLogRequestDebug(messages: MessageParam[]): boolean {
  *   billing-version sync must build its headers with the same label, or it
  *   cannot find the header shaping emitted (Issue #91).
  */
-export function shapeAnthropicOAuthPayload(
+export async function shapeAnthropicOAuthPayload(
   payload: unknown,
   entrypoint: string = DEFAULT_CLAUDE_CODE_ENTRYPOINT,
-): unknown {
+): Promise<unknown> {
   if (!isAnthropicMessagesPayload(payload)) {
     return payload;
   }
@@ -228,11 +222,12 @@ export function shapeAnthropicOAuthPayload(
   const shapedSystem = Array.isArray(payload.system)
     ? shapeSystemBlocks(payload.system as TextBlock[])
     : payload.system;
-  const finalSystem = prependBillingHeader(
-    shapedSystem,
-    normalizedMessages,
+  const billingHeader = await buildBillingHeaderValue(
+    getFirstUserText(normalizedMessages),
+    resolveClaudeCodeVersion(),
     entrypoint,
   );
+  const finalSystem = prependBillingBlock(shapedSystem, billingHeader);
 
   if (shouldLogRequestDebug(messages)) {
     debugLog("before-provider-request", {

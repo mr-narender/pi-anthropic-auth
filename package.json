@@ -1,6 +1,6 @@
 {
   "name": "@gotgenes/pi-anthropic-auth",
-  "version": "3.8.0",
+  "version": "3.9.0",
   "description": "Pi extension package for Anthropic OAuth compatibility",
   "author": {
     "name": "Chris Lasher"
@@ -80,6 +80,7 @@
     "@earendil-works/pi-ai": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",
     "@types/node": "^22.15.3",
+    "esbuild": "^0.28.2",
     "eslint": "^10.4.1",
     "fallow": "^2.91.0",
     "globals": "^17.6.0",
